@@ -20,6 +20,11 @@ from models.financeiro import (
     RegistroCategoria, DocumentoPDF, STATUS_ATIVO,
 )
 
+# Quantos registros (mais recentes) cada modo do RAG considera.
+# Dimensionado para a base com ~200 notas fiscais.
+LIMITE_RAG_SIMPLES = 250
+LIMITE_RAG_EMBEDDINGS = 250
+
 # Cache em memória para embeddings de registros para otimizar chamadas à API
 _EMBEDDINGS_CACHE: Dict[str, List[float]] = {}
 
@@ -161,7 +166,7 @@ class AgentRAG:
     # =========================================================
     # 1. RAG SIMPLES (Recuperação direta tabular do Banco)
     # =========================================================
-    def _retrieve_data_simple(self, session: Session, query: str, limite: int = 25) -> Tuple[str, List[Dict[str, Any]]]:
+    def _retrieve_data_simple(self, session: Session, query: str, limite: int = LIMITE_RAG_SIMPLES) -> Tuple[str, List[Dict[str, Any]]]:
         """
         Retriever Simples: Consulta direta aos registros ativos do banco de dados
         (equivalente ao _retrieve_data dos slides de aula).
@@ -222,7 +227,7 @@ class AgentRAG:
         3. Calcula a similaridade de cosseno.
         4. Retorna os top_k registros semanticamente mais relevantes.
         """
-        documentos = self._carregar_registros_completos(session, limite=100)
+        documentos = self._carregar_registros_completos(session, limite=LIMITE_RAG_EMBEDDINGS)
         if not documentos:
             return "Nenhum registro financeiro encontrado no banco de dados.", []
 

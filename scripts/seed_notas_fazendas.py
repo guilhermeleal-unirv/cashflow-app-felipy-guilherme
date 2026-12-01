@@ -1,5 +1,5 @@
 """
-Seed de notas fiscais FICTÍCIAS de fazendas para povoar o banco do CASHFLOW
+Seed de 200 notas fiscais FICTÍCIAS de fazendas para povoar o banco do CASHFLOW
 e dar material para as consultas do RAG (Simples e Embeddings).
 
 Todos os nomes, CNPJs e CPFs são inventados (os dígitos verificadores são
@@ -46,7 +46,7 @@ from models.financeiro import (  # noqa: E402
     Titular,
 )
 
-QTD_NOTAS = 40
+QTD_NOTAS = 200
 SEMENTE = 2026  # random determinístico: rodar de novo gera as mesmas notas
 
 
@@ -167,13 +167,15 @@ def gerar_notas():
     notas = []
     # Garante pelo menos uma nota de cada tipo; o restante é sorteado pelo peso
     sorteio = list(MODELOS_NOTA) + rng.choices(MODELOS_NOTA, weights=pesos, k=QTD_NOTAS - len(MODELOS_NOTA))
-    for modelo in sorteio:
+    # Números de NF-e únicos (o nome do PDF identifica a nota no seed)
+    numeros_nf = rng.sample(range(1000, 100000), QTD_NOTAS)
+    for idx, modelo in enumerate(sorteio):
         chave, cat_nome, cat_tipo, vmin, vmax, max_parc, _ = modelo
         titular = rng.choice(titulares)
         emissao = DATA_INICIO + timedelta(days=rng.randint(0, dias))
         valor = round(rng.uniform(vmin, vmax), 2)
         qtd_parc = rng.randint(1, max_parc)
-        numero_nf = 1000 + rng.randint(0, 98999)
+        numero_nf = numeros_nf[idx]
         parceiro = parceiros[chave]
 
         # Divide o valor em parcelas de 30 em 30 dias; a última absorve os centavos
