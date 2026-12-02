@@ -49,8 +49,22 @@ def _cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
 
 def _termo_vetor_fallback(texto: str, vocabulario: List[str]) -> List[float]:
     """Fallback local para vetorização semântica por termos (em caso de limite de cota de API)."""
-    tokens = set(_normalizar_texto(texto).split())
+    tokens = set(re.findall(r"\w+", _normalizar_texto(texto)))
     return [1.0 if t in tokens else 0.0 for t in vocabulario]
+
+
+# Vocabulário do vetor local (usado só quando os embeddings do Gemini não estão disponíveis)
+_VOCABULARIO_LOCAL = [
+    "nota", "fiscal", "manutencao", "operacao", "insumos", "agricolas", "trator",
+    "pecas", "peca", "maquinas", "combustivel", "diesel", "adubo", "fertilizantes",
+    "defensivos", "sementes", "racao", "gado", "veterinarios", "vacinas", "frete",
+    "irrigacao", "soja", "milho", "leite", "venda", "pagar", "receber", "apagar",
+    "areceber", "vencimento", "parcela", "fornecedor", "cliente", "faturado",
+    "titular", "valor", "total", "fazenda", "sitio", "agropecuaria", "implementos",
+]
+
+# Modelo de embeddings do Gemini que funcionou nesta execução (descoberto dinamicamente)
+_EMBEDDING_MODELO_OK: Optional[str] = None
 
 
 class AgentRAG:
@@ -119,11 +133,16 @@ class AgentRAG:
         ultimo_erro = None
         for nome in self._candidatos_modelos()[:8]:
             try:
-                resposta = genai.GenerativeModel(nome).generate_content(prompt)
+                # Sem retry automático e com timeout curto: se o modelo estiver sem cota
+                # ou indisponível, passa logo para o próximo candidato.
+                resposta = genai.GenerativeModel(nome).generate_content(
+                    prompt, request_options={"timeout": 45, "retry": None}
+                )
                 if resposta and getattr(resposta, "text", None):
                     self.model_name = nome
                     return resposta.text.strip()
             except Exception as e:
+                print(f"[AgentRAG] Modelo {nome} falhou: {str(e)[:160]}")
                 ultimo_erro = e
                 continue
         raise RuntimeError(f"Nenhum modelo Gemini respondeu. Último erro: {ultimo_erro}")
@@ -222,30 +241,52 @@ class AgentRAG:
     # =========================================================
     # 2. RAG EMBEDDINGS (Recuperação Vetorial por Similaridade)
     # =========================================================
-    def _gerar_embedding(self, texto: str, api_key: Optional[str] = None) -> List[float]:
-        """Gera embedding do texto via Gemini API com fallback inteligente."""
-        chave = api_key or self.api_key
-        if chave:
-            try:
-                genai.configure(api_key=chave)
-                result = genai.embed_content(
-                    model=self.embedding_model,
-                    content=texto,
-                    task_type="retrieval_document"
-                )
-                if result and "embedding" in result:
-                    return result["embedding"]
-            except Exception as e:
-                print(f"[AgentRAG] Aviso embedding Gemini: {e}")
+    def _modelos_embedding(self) -> List[str]:
+        """Modelos de embedding que a chave suporta (descobertos dinamicamente), com fixos de reserva."""
+        fixos = ["models/gemini-embedding-001", "models/text-embedding-004"]
+        try:
+            disponiveis = [
+                m.name for m in genai.list_models()
+                if "embedContent" in getattr(m, "supported_generation_methods", [])
+            ]
+        except Exception:
+            disponiveis = []
+        ordem: List[str] = []
+        for nome in disponiveis + fixos:
+            if nome not in ordem:
+                ordem.append(nome)
+        return ordem
 
-        # Fallback local se não houver chave ou exceder quota
-        tokens_base = [
-            "nota", "fiscal", "manutencao", "operacao", "insumos", "agricolas", "trator",
-            "pecas", "peca", "maquinas", "combustivel", "adubo", "pagar", "receber",
-            "vencimento", "parcela", "fornecedor", "cliente", "faturado", "titular",
-            "valor", "total", "iguaçu", "beltrano", "ciclano", "fulano", "agro"
-        ]
-        return _termo_vetor_fallback(texto, tokens_base)
+    def _embed_remoto(self, textos: List[str], task_type: str, chave: Optional[str]) -> Optional[List[List[float]]]:
+        """Embeddings via Gemini, em lotes. Devolve None se nenhum modelo funcionar (aí usa-se o vetor local)."""
+        global _EMBEDDING_MODELO_OK
+        if not chave or not textos:
+            return None
+        genai.configure(api_key=chave)
+        candidatos = [_EMBEDDING_MODELO_OK] if _EMBEDDING_MODELO_OK else self._modelos_embedding()[:4]
+        for nome in candidatos:
+            try:
+                vetores: List[List[float]] = []
+                for i in range(0, len(textos), 50):
+                    resultado = genai.embed_content(
+                        model=nome, content=textos[i:i + 50], task_type=task_type,
+                        request_options={"timeout": 40, "retry": None},
+                    )
+                    vetores.extend(resultado["embedding"])
+                if len(vetores) == len(textos):
+                    _EMBEDDING_MODELO_OK = nome
+                    return vetores
+            except Exception as e:
+                print(f"[AgentRAG] Embedding {nome} falhou: {str(e)[:160]}")
+                _EMBEDDING_MODELO_OK = None
+        return None
+
+    def _gerar_embedding(self, texto: str, api_key: Optional[str] = None) -> List[float]:
+        """Gera embedding do texto via Gemini API com fallback local."""
+        vetores = self._embed_remoto([texto], "retrieval_document", api_key or self.api_key)
+        if vetores:
+            return vetores[0]
+        return _termo_vetor_fallback(texto, _VOCABULARIO_LOCAL)
 
     def _retrieve_data_embeddings(
         self,
@@ -265,19 +306,37 @@ class AgentRAG:
         if not documentos:
             return "Nenhum registro financeiro encontrado no banco de dados.", []
 
-        # 1. Vetoriza pergunta do usuário
-        query_embedding = self._gerar_embedding(query, api_key=api_key)
+        chave = api_key or self.api_key
 
-        # 2. Vetoriza cada documento com cache
+        # 1. Vetoriza a pergunta (Gemini; se indisponível, usa o vetor local para tudo)
+        vetor_q = self._embed_remoto([query], "retrieval_query", chave)
+        remoto = bool(vetor_q)
+        query_embedding = vetor_q[0] if remoto else _termo_vetor_fallback(query, _VOCABULARIO_LOCAL)
+        tipo = "g" if remoto else "l"
+
+        # 2. Vetoriza os documentos que ainda não estão no cache (em lote)
+        def _chave(doc):
+            return f"{tipo}:doc_{doc['id']}_{doc['valor_total']}_{doc['categoria']}"
+
+        pendentes = [d for d in documentos if _chave(d) not in _EMBEDDINGS_CACHE]
+        if pendentes:
+            vetores = None
+            if remoto:
+                vetores = self._embed_remoto([d["texto_semantico"] for d in pendentes], "retrieval_document", chave)
+                if not vetores:
+                    # Gemini falhou nos documentos: refaz tudo com o vetor local para manter vetores comparáveis
+                    remoto, tipo = False, "l"
+                    query_embedding = _termo_vetor_fallback(query, _VOCABULARIO_LOCAL)
+                    pendentes = [d for d in documentos if _chave(d) not in _EMBEDDINGS_CACHE]
+            if not remoto:
+                vetores = [_termo_vetor_fallback(d["texto_semantico"], _VOCABULARIO_LOCAL) for d in pendentes]
+            for d, v in zip(pendentes, vetores):
+                _EMBEDDINGS_CACHE[_chave(d)] = v
+
+        # 3. Similaridade de cosseno com cada documento
         ranqueados = []
         for doc in documentos:
-            cache_key = f"doc_{doc['id']}_{doc['valor_total']}_{doc['categoria']}"
-            if cache_key in _EMBEDDINGS_CACHE:
-                doc_vec = _EMBEDDINGS_CACHE[cache_key]
-            else:
-                doc_vec = self._gerar_embedding(doc["texto_semantico"], api_key=api_key)
-                _EMBEDDINGS_CACHE[cache_key] = doc_vec
-
+            doc_vec = _EMBEDDINGS_CACHE[_chave(doc)]
             score = _cosine_similarity(query_embedding, doc_vec)
             doc_copia = dict(doc)
             doc_copia["similaridade_score"] = round(score, 4)
