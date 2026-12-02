@@ -8,6 +8,7 @@ Implementa as duas abordagens exigidas na N3:
 import os
 import math
 import re
+import time
 import unicodedata
 from datetime import date, datetime
 from typing import List, Dict, Any, Optional, Tuple
@@ -118,10 +119,15 @@ class AgentRAG:
             ]
         except Exception:
             disponiveis = []
-        flash = [m for m in disponiveis if "flash" in m and "lite" not in m and "image" not in m]
-        outros = [m for m in disponiveis if m not in flash]
+        # Só modelos de texto "normais": descarta voz, imagem, áudio, live, omni, embeddings etc.
+        excluir = ("tts", "image", "audio", "live", "omni", "embedding", "robotics", "computer", "aqa", "veo", "imagen")
+        texto = [m for m in disponiveis if "gemini" in m and not any(x in m for x in excluir)]
+        # Os "lite" têm a maior cota gratuita; depois os "flash"; depois o resto
+        lite = [m for m in texto if "lite" in m]
+        flash = [m for m in texto if "flash" in m and m not in lite]
+        outros = [m for m in texto if m not in lite and m not in flash]
         vistos, candidatos = set(), []
-        for nome in flash + outros + fixos:
+        for nome in lite + flash + outros + fixos:
             if nome not in vistos:
                 vistos.add(nome)
                 candidatos.append(nome)
@@ -131,7 +137,21 @@ class AgentRAG:
         """Tenta gerar a resposta modelo a modelo até um funcionar (modelos antigos são aposentados)."""
         genai.configure(api_key=chave)
         ultimo_erro = None
-        for nome in self._candidatos_modelos()[:8]:
+        candidatos = self._candidatos_modelos()[:6]
+        # Duas rodadas: erros 503 (alta demanda) e 429 (limite por minuto) costumam ser passageiros
+        for rodada in range(2):
+            if rodada:
+                time.sleep(8)
+            texto = self._tentar_modelos(prompt, candidatos)
+            if isinstance(texto, str):
+                return texto
+            ultimo_erro = texto
+        raise RuntimeError(f"Nenhum modelo Gemini respondeu. Último erro: {ultimo_erro}")
+
+    def _tentar_modelos(self, prompt: str, candidatos: List[str]):
+        """Tenta cada modelo; devolve o texto ou a última exceção."""
+        ultimo_erro = None
+        for nome in candidatos:
             try:
                 # Sem retry automático e com timeout curto: se o modelo estiver sem cota
                 # ou indisponível, passa logo para o próximo candidato.
@@ -145,7 +165,7 @@ class AgentRAG:
                 print(f"[AgentRAG] Modelo {nome} falhou: {str(e)[:160]}")
                 ultimo_erro = e
                 continue
-        raise RuntimeError(f"Nenhum modelo Gemini respondeu. Último erro: {ultimo_erro}")
+        return ultimo_erro or RuntimeError("Nenhum modelo candidato disponível")
 
     def _carregar_registros_completos(self, session: Session, limite: int = 50) -> List[Dict[str, Any]]:
         """Recupera todos os registros ativos com relacionamentos completos carregados."""
@@ -267,11 +287,20 @@ class AgentRAG:
         for nome in candidatos:
             try:
                 vetores: List[List[float]] = []
-                for i in range(0, len(textos), 50):
-                    resultado = genai.embed_content(
-                        model=nome, content=textos[i:i + 50], task_type=task_type,
-                        request_options={"timeout": 40, "retry": None},
-                    )
+                for i in range(0, len(textos), 20):
+                    for tentativa in range(3):
+                        try:
+                            resultado = genai.embed_content(
+                                model=nome, content=textos[i:i + 20], task_type=task_type,
+                                request_options={"timeout": 40, "retry": None},
+                            )
+                            break
+                        except Exception as e:
+                            # 429 = limite por minuto da cota gratuita: espera e tenta o mesmo lote de novo
+                            if "429" in str(e) and tentativa < 2:
+                                time.sleep(25)
+                                continue
+                            raise
                     vetores.extend(resultado["embedding"])
                 if len(vetores) == len(textos):
                     _EMBEDDING_MODELO_OK = nome
