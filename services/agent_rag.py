@@ -94,6 +94,40 @@ class AgentRAG:
                 continue
         raise RuntimeError(f"Não foi possível instanciar nenhum modelo Gemini. Erro: {ultimo_erro}")
 
+    def _candidatos_modelos(self) -> List[str]:
+        """Modelos que a chave consegue usar (descobertos dinamicamente), com os fixos como reserva."""
+        fixos = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash", "gemini-pro"]
+        try:
+            disponiveis = [
+                m.name.replace("models/", "") for m in genai.list_models()
+                if "generateContent" in getattr(m, "supported_generation_methods", [])
+            ]
+        except Exception:
+            disponiveis = []
+        flash = [m for m in disponiveis if "flash" in m and "lite" not in m and "image" not in m]
+        outros = [m for m in disponiveis if m not in flash]
+        vistos, candidatos = set(), []
+        for nome in flash + outros + fixos:
+            if nome not in vistos:
+                vistos.add(nome)
+                candidatos.append(nome)
+        return candidatos
+
+    def _gerar_com_fallback(self, prompt: str, chave: str) -> str:
+        """Tenta gerar a resposta modelo a modelo até um funcionar (modelos antigos são aposentados)."""
+        genai.configure(api_key=chave)
+        ultimo_erro = None
+        for nome in self._candidatos_modelos()[:8]:
+            try:
+                resposta = genai.GenerativeModel(nome).generate_content(prompt)
+                if resposta and getattr(resposta, "text", None):
+                    self.model_name = nome
+                    return resposta.text.strip()
+            except Exception as e:
+                ultimo_erro = e
+                continue
+        raise RuntimeError(f"Nenhum modelo Gemini respondeu. Último erro: {ultimo_erro}")
+
     def _carregar_registros_completos(self, session: Session, limite: int = 50) -> List[Dict[str, Any]]:
         """Recupera todos os registros ativos com relacionamentos completos carregados."""
         query = select(RegistroFinanceiro).where(RegistroFinanceiro.status == STATUS_ATIVO).order_by(RegistroFinanceiro.id.desc()).limit(limite)
@@ -305,10 +339,9 @@ RESPOSTA CLARA E OBJETIVA:
             )
 
         try:
-            modelo = self._obter_modelo_gerativo(api_key=chave)
-            response = modelo.generate_content(prompt)
-            if response and getattr(response, "text", None):
-                return response.text.strip()
+            texto = self._gerar_com_fallback(prompt, chave)
+            if texto:
+                return texto
             return "O modelo de IA não retornou texto na resposta."
         except Exception as e:
             return (
